@@ -1,0 +1,2 @@
+# "proxy_pass" with variables looks the upstream hostname up at runtime (instead of once at startup, which would go stale), and that needs a resolver
+resolver ${NGINX_LOCAL_RESOLVERS} valid=300s ipv6=off;

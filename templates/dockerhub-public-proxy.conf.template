@@ -1,0 +1,112 @@
+# (included inside "http {}" by /etc/nginx/nginx.conf)
+
+# see https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control for a good reference on Cache-Control headers in general
+
+# If the URL we're proxying includes "sha256:", it's likely a content-addressable digest (either pulling a manifest by digest or pulling a content blob), and the "sha256:xxx" portion is explicitly a hash of the requested content and thus is explicitly infinitely cacheable by definition.
+map $uri $dockerhub_public_proxy_is_digest {
+	~/sha256: 1;
+	default   0;
+}
+# 200 = success, 301 = Moved Permanently, 308 = Permanent Redirect (a year)
+# other redirects (like the 307 for blobs) are likely somewhat less cacheable (temporary), so let's dial it back (30m)
+# everything else (and everything that is not a digest) is not cacheable
+map "$dockerhub_public_proxy_is_digest:$status" $dockerhub_public_proxy_cc {
+	default            "no-cache";
+	~^1:(200|301|308)$ "public, max-age=31536000";
+	~^1:3[0-9][0-9]$   "public, max-age=1800";
+}
+
+# credentials (if any) for the token request come from dockerhub-public-proxy.js as a base64 "cred" argument of the subrequest, and no Authorization header at all is sent without one
+map $arg_cred $dockerhub_public_proxy_token_authorization {
+	default "Basic $arg_cred";
+	""      "";
+}
+
+js_path /etc/nginx;
+js_import dockerhub_public_proxy from dockerhub-public-proxy.js;
+js_var $dockerhub_public_proxy_token;
+js_var $dockerhub_public_proxy_retried;
+
+# registry tokens are good for 300s, and are cached (per repository, shared between workers) for a bit less than that
+proxy_cache_path /var/cache/nginx/dockerhub_public_proxy_tokens levels=1 keys_zone=dockerhub_public_proxy_tokens:1m max_size=10m inactive=10m use_temp_path=off;
+
+server {
+	listen ${DOCKERHUB_PUBLIC_PROXY_LISTEN};
+
+	# the default is a single page, which is smaller than the real token response (a token and an access_token, both JWTs)
+	subrequest_output_buffer_size 64k;
+
+	location = / {
+		return 302 https://github.com/tianon/dockerhub-public-proxy;
+	}
+
+	# this is often used as a "ping" endpoint (https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#determining-support)
+	# let's let this be cached for 24h (possibly reused stale cache up to 48h)? 🤷  we could set this even longer but this feels like a good balance between *too* long if it ever does need to change and too short wasting cycles revalidating all the time
+	location = /v2/ {
+		default_type "application/json;charset=UTF-8";
+		add_header Cache-Control "public, max-age=86400, stale-while-revalidate=86400, stale-if-error=86400" always;
+		return 200 '{}';
+	}
+
+	# everything else under /v2/ is handled by dockerhub-public-proxy.js, which fetches a token and then hands off to one of the "/_up/" locations below
+	location ~ ^/v2/ {
+		if ($request_method !~ ^(GET|HEAD)$) {
+			return 405;
+		}
+		js_content dockerhub_public_proxy.route;
+	}
+
+	location ~ ^/_token_fetch/(?<dockerhub_public_proxy_repo>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$ {
+		internal;
+		proxy_pass ${DOCKERHUB_PUBLIC_PROXY_AUTH}/token?service=registry.docker.io&scope=repository:$dockerhub_public_proxy_repo:pull;
+		proxy_http_version 1.1;
+		# (a subrequest shares the client's request headers, so without this a client's own headers (a Cookie, for example) reach the token service, and the token that comes back is cached for everyone)
+		proxy_pass_request_headers off;
+		proxy_pass_request_body off;
+		proxy_set_header Connection "";
+		proxy_set_header Host ${DOCKERHUB_PUBLIC_PROXY_AUTH_HOST};
+		proxy_set_header User-Agent "${DOCKERHUB_PUBLIC_PROXY_USER_AGENT}";
+		proxy_set_header Authorization $dockerhub_public_proxy_token_authorization;
+		proxy_set_header Accept-Encoding "";
+		proxy_ssl_server_name on;
+		proxy_ssl_verify on;
+		proxy_ssl_verify_depth 5;
+		proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+
+		proxy_cache dockerhub_public_proxy_tokens;
+		proxy_cache_key $dockerhub_public_proxy_repo;
+		proxy_cache_valid 200 240s;
+		proxy_cache_lock on;
+		# dockerhub-public-proxy.js sets "refresh=1" after the registry rejects a token we thought was good
+		proxy_cache_bypass $arg_refresh;
+		proxy_ignore_headers Cache-Control Expires Set-Cookie Vary X-Accel-Expires;
+	}
+
+	# everything except tag manifests: pass through as-is
+	location ~ ^/_up/pass(?<dockerhub_public_proxy_path>/v2/.+)$ {
+		internal;
+		include /etc/nginx/conf.d/registry-proxy.inc;
+		proxy_set_header Authorization "Bearer $dockerhub_public_proxy_token";
+		proxy_pass ${DOCKERHUB_PUBLIC_PROXY_REGISTRY}$dockerhub_public_proxy_path$is_args$args;
+		add_header Cache-Control $dockerhub_public_proxy_cc always;
+		proxy_intercept_errors on;
+		error_page 401 = @dockerhub_public_proxy_retry;
+	}
+
+	# tag manifests: HEAD upstream, then redirect to the digest (see "tagHeaders" in dockerhub-public-proxy.js)
+	location ~ ^/_up/tag(?<dockerhub_public_proxy_path>/v2/.+)$ {
+		internal;
+		include /etc/nginx/conf.d/registry-proxy.inc;
+		proxy_method HEAD;
+		proxy_set_header Authorization "Bearer $dockerhub_public_proxy_token";
+		proxy_pass ${DOCKERHUB_PUBLIC_PROXY_REGISTRY}$dockerhub_public_proxy_path$is_args$args;
+		add_header Cache-Control "no-cache" always;
+		js_header_filter dockerhub_public_proxy.tagHeaders;
+		proxy_intercept_errors on;
+		error_page 401 = @dockerhub_public_proxy_retry;
+	}
+
+	location @dockerhub_public_proxy_retry {
+		js_content dockerhub_public_proxy.retry;
+	}
+}
