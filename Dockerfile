@@ -1,51 +1,37 @@
-FROM perl:5.40-slim-trixie
+# the mock Docker Hub (registry and token service) that the tests in the image run against
+FROM golang:1.27-trixie AS mock
+WORKDIR /src
+COPY test/mock/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /mock .
 
+
+FROM nginx:1.31-trixie
+
+# njs (ngx_http_js_module.so) ships in the default (Debian, non-slim) official images, so nothing needs to be installed for the proxy itself
+# (jq is for the tests)
 RUN set -eux; \
-	apt-get install --update -y --no-install-recommends \
-		ca-certificates \
-		wget \
-	; \
+	apt-get install --update -y --no-install-recommends jq; \
 	apt-get dist-clean
 
-# secure by default ♥ (thanks to sri!)
-ENV PERL_CPANM_OPT --verbose --mirror https://cpan.metacpan.org
-# TODO find a way to make --mirror-only / SSL work with backpan too :(
-#RUN cpanm Digest::SHA Module::Signature
-# TODO find a way to make --verify work with backpan as well :'(
-#ENV PERL_CPANM_OPT $PERL_CPANM_OPT --verify
+RUN rm -f /etc/nginx/conf.d/default.conf
+COPY nginx.conf /etc/nginx/nginx.conf
+COPY dockerhub-public-proxy.js /etc/nginx/dockerhub-public-proxy.js
+# the official entrypoint renders these into /etc/nginx/conf.d/ (substituting the environment variables below)
+COPY templates/ /etc/nginx/templates/
 
-# reinstall cpanm itself, for good measure
-RUN cpanm App::cpanminus
+# fills in NGINX_LOCAL_RESOLVERS from /etc/resolv.conf (the upstream hostnames are looked up at runtime, so nginx needs a "resolver")
+ENV NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1
 
-RUN set -eux; \
-	savedAptMark="$(apt-mark showmanual)"; \
-	apt-get install --update -y --no-install-recommends \
-		gcc \
-		libc-dev \
-		libssl-dev \
-		zlib1g-dev \
-	; \
-	cpanm \
-		EV \
-		IO::Socket::IP \
-		IO::Socket::Socks \
-		Net::DNS::Native \
-	; \
-# the tests for IO::Socket::SSL like to hang... :(
-	cpanm --notest IO::Socket::SSL; \
-	apt-mark auto '.*' > /dev/null; \
-	apt-mark manual $savedAptMark > /dev/null; \
-	apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
-	apt-get dist-clean
+ENV DOCKERHUB_PUBLIC_PROXY_LISTEN=3000
+ENV DOCKERHUB_PUBLIC_PROXY_REGISTRY=https://registry-1.docker.io DOCKERHUB_PUBLIC_PROXY_REGISTRY_HOST=registry-1.docker.io
+ENV DOCKERHUB_PUBLIC_PROXY_AUTH=https://auth.docker.io DOCKERHUB_PUBLIC_PROXY_AUTH_HOST=auth.docker.io
+ENV DOCKERHUB_PUBLIC_PROXY_USER_AGENT=https://github.com/tianon/dockerhub-public-proxy
 
-# https://metacpan.org/pod/release/SRI/Mojolicious-7.94/lib/Mojo/IOLoop.pm#DESCRIPTION
-ENV LIBEV_FLAGS 4
-# epoll (Linux)
+# optional (and not set here, since it is a secret): DOCKERHUB_PUBLIC_PROXY_CREDENTIALS, one "username:password" per line
 
-# https://github.com/mojolicious/mojo/tags
-# https://github.com/mojolicious/mojo/blob/main/Changes
-RUN cpanm Mojolicious@8.73
+# the tests (see the README)
+COPY --from=mock /mock /usr/local/lib/dockerhub-public-proxy/test/mock
+COPY test/*.sh /usr/local/lib/dockerhub-public-proxy/test/
+RUN ln -s /usr/local/lib/dockerhub-public-proxy/test/run.sh /usr/local/bin/dockerhub-public-proxy-test
 
 EXPOSE 3000
-COPY dockerhub-public-proxy.pl /usr/local/bin/
-CMD ["dockerhub-public-proxy.pl", "daemon"]

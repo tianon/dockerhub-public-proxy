@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+  schedule:
+    # weekly, mostly for the live tests (see below), which notice Docker Hub changing underneath us
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+    inputs:
+      live:
+        description: also test against the real Docker Hub (anonymously, and with the repository's credentials)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: 'bash -Eeuo pipefail -x {0}'
+
+jobs:
+  test:
+    name: test (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "mock" (everything against a mock Docker Hub) always runs, and the live modes (a short smoke test against the real Docker Hub, first anonymously and then with credentials) only on scheduled runs and on manual runs that did not uncheck the box, so nobody waiting on a push depends on Docker Hub being up and happy
+        mode: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.live)) && '["mock", "live", "live-credentials"]' || '["mock"]') }}
+    steps:
+      - uses: tianon/actions/checkout/composite@13840c89f2e74371d53ff8773c13985d132bfa16 # HEAD
+      - name: build
+        run: docker build --pull --tag dockerhub-public-proxy .
+      - name: test
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          case "$MODE" in
+            mock)
+              export LIVE=
+              ;;
+            live)
+              export LIVE=only
+              ;;
+            live-credentials)
+              export LIVE=only
+              # the runners come with Docker Hub credentials in their Docker configuration, so there is nothing to set up (just to keep out of the log)
+              { set +x; } 2>/dev/null
+              auth="$(jq -r '.auths["https://index.docker.io/v1/"].auth // empty' ~/.docker/config.json 2>/dev/null || true)"
+              if [ -z "$auth" ]; then
+                echo >&2 'no Docker Hub credentials in ~/.docker/config.json; what it does have:'
+                jq -c '{ auths: ((.auths // {}) | keys), credsStore, credHelpers }' ~/.docker/config.json >&2 || echo >&2 '(nothing readable)'
+                exit 1
+              fi
+              DOCKERHUB_PUBLIC_PROXY_CREDENTIALS="$(base64 -d <<<"$auth")"
+              echo "::add-mask::$DOCKERHUB_PUBLIC_PROXY_CREDENTIALS"
+              echo "::add-mask::${DOCKERHUB_PUBLIC_PROXY_CREDENTIALS#*:}"
+              export DOCKERHUB_PUBLIC_PROXY_CREDENTIALS
+              set -x
+              ;;
+            *)
+              echo >&2 "error: unknown test mode: $MODE"
+              exit 1
+              ;;
+          esac
+          docker run --rm --env LIVE --env DOCKERHUB_PUBLIC_PROXY_CREDENTIALS dockerhub-public-proxy dockerhub-public-proxy-test
